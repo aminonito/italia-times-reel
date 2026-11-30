@@ -1,0 +1,1171 @@
+### FILE: neon.py
+# Stile "NEON 3D": fondo blu notte, mappa dell'Italia a neon in prospettiva, piattaforme isometriche
+# turchesi con icone 3D collegate da archi luminosi, carte 3D, griglia neon, rete di carte, carta "circuito".
+# Coordinate in pixel dello schermo; per il 16:9 chiamare set_size(1920, 1080) prima di tutto.
+# Asset: /home/claude/mapassets/italia_map.json (confini ISTAT CC BY) per la mappa.
+import json, math, random
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageChops
+from dark import font, ease, ease_io, PB, PS
+
+W, H, FPS = 1080, 1920, 30
+NAVY0 = (6, 11, 26); NAVY1 = (14, 28, 60)
+CYAN = (64, 170, 255); TEAL = (38, 196, 184); WHITE = (240, 246, 255); BLUE = (42, 98, 214)
+GOLD = (245, 190, 60); RED = (232, 76, 76); GREY = (205, 212, 225); GREEN = (70, 210, 130)
+
+def set_size(w, h):
+    global W, H, _BG
+    W, H = w, h; _BG = None
+
+_BG = None
+def bg():
+    global _BG
+    if _BG is None:
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        r = np.sqrt(((xx - W / 2) / W) ** 2 + ((yy - H * 0.42) / H) ** 2)
+        u = np.clip(r / 0.75, 0, 1)[..., None]
+        a = np.array(NAVY1, np.float32) * (1 - u) + np.array(NAVY0, np.float32) * u
+        a += np.random.default_rng(3).normal(0, 1.6, (H, W, 1))
+        _BG = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).convert("RGBA")
+    return _BG
+
+def glow(layer, radius=14, strength=1.6):
+    """aggiunge un alone luminoso al livello (RGBA)"""
+    b = layer.filter(ImageFilter.GaussianBlur(radius))
+    if strength != 1:
+        r, g, bb, a = b.split(); a = a.point(lambda v: min(255, int(v * strength))); b = Image.merge("RGBA", (r, g, bb, a))
+    out = Image.new("RGBA", layer.size, (0, 0, 0, 0)); out.alpha_composite(b); out.alpha_composite(layer)
+    return out
+
+def shade(c, k): return tuple(max(0, min(255, int(v * k))) for v in c)
+
+def _pop(age, d=0.35):
+    if age < 0: return 0.0
+    u = min(1.0, age / d)
+    return (0.55 + 0.45 * ease(u)) + 0.10 * math.sin(math.pi * u) if u < 1 else 1.0
+
+# ---------------- primitive isometriche ----------------
+ISO = (0.866, 0.5)
+def iso_box(d, cx, cy, w, dp, h, col, top=None):
+    """scatola isometrica: (cx, cy) = centro della base in basso; w larghezza (asse x), dp profondità (asse y), h altezza"""
+    cx_, sy = ISO
+    A = (cx - w * cx_ / 2 + dp * cx_ / 2, cy - w * sy / 2 - dp * sy / 2)
+    def P(x, y, z):  # x lungo w, y lungo dp, origine al centro della base
+        return (cx + (x - y) * cx_, cy + (x + y) * sy - z)
+    hw, hd = w / 2, dp / 2
+    c0, c1, c2, c3 = P(-hw, -hd, 0), P(hw, -hd, 0), P(hw, hd, 0), P(-hw, hd, 0)
+    t0, t1, t2, t3 = P(-hw, -hd, h), P(hw, -hd, h), P(hw, hd, h), P(-hw, hd, h)
+    d.polygon([c3, c2, t2, t3], fill=shade(col, 0.78) + (255,))           # faccia sinistra
+    d.polygon([c1, c2, t2, t1], fill=shade(col, 0.6) + (255,))            # faccia destra
+    d.polygon([t0, t1, t2, t3], fill=(top or shade(col, 1.08)) + (255,))  # sopra
+    return dict(P=P, top=[t0, t1, t2, t3], left=[c3, c2, t2, t3], right=[c1, c2, t2, t1])
+
+def iso_disc(d, cx, cy, rx, h, col):
+    ry = rx * 0.5
+    d.rectangle([cx - rx, cy - h, cx + rx, cy], fill=shade(col, 0.6) + (255,))
+    d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=shade(col, 0.6) + (255,))
+    d.ellipse([cx - rx, cy - h - ry, cx + rx, cy - h + ry], fill=col + (255,))
+    d.ellipse([cx - rx * 0.82, cy - h - ry * 0.82, cx + rx * 0.82, cy - h + ry * 0.82], outline=shade(col, 1.25) + (255,), width=max(2, int(rx * 0.03)))
+
+_ic = {}
+def iso_icon(kind, size, platform=True):
+    """icona 3D su piattaforma turchese. kind: shop, house, office, laptop, coins, docs, factory, calc, bank, car, euro"""
+    key = (kind, size, platform)
+    if key in _ic: return _ic[key]
+    S = size * 2; im = Image.new("RGBA", (S, S), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+    cx, base = S / 2, S * 0.70
+    if platform:
+        iso_disc(d, cx, S * 0.84, S * 0.44, S * 0.07, TEAL)
+        base = S * 0.84 - S * 0.07
+    u = S / 100
+    if kind == "shop":
+        b = iso_box(d, cx, base, 46 * u, 34 * u, 34 * u, (236, 238, 244))
+        P = b["P"]
+        for k in range(6):   # tenda a strisce sulla faccia sinistra
+            x0 = -23 + k * 46 / 6; x1 = x0 + 46 / 6
+            pts = [P(x0 * u, 17 * u, 34 * u), P(x1 * u, 17 * u, 34 * u), P(x1 * u, 27 * u, 24 * u), P(x0 * u, 27 * u, 24 * u)]
+            d.polygon(pts, fill=(RED if k % 2 == 0 else WHITE) + (255,))
+        d.polygon([P(-8 * u, 17 * u, 0), P(8 * u, 17 * u, 0), P(8 * u, 17 * u, 20 * u), P(-8 * u, 17 * u, 20 * u)], fill=BLUE + (255,))
+    elif kind == "house":
+        b = iso_box(d, cx, base, 40 * u, 40 * u, 26 * u, (236, 238, 244)); P = b["P"]
+        r = 26 * u; top = 46 * u
+        d.polygon([P(-22 * u, -22 * u, r), P(-22 * u, 22 * u, r), P(0, 22 * u, top), P(0, -22 * u, top)], fill=shade(RED, 0.95) + (255,))
+        d.polygon([P(22 * u, -22 * u, r), P(22 * u, 22 * u, r), P(0, 22 * u, top), P(0, -22 * u, top)], fill=shade(RED, 0.7) + (255,))
+        d.polygon([P(-22 * u, 22 * u, r), P(22 * u, 22 * u, r), P(0, 22 * u, top)], fill=(220, 224, 232, 255))
+        d.polygon([P(-5 * u, 20 * u, 0), P(5 * u, 20 * u, 0), P(5 * u, 20 * u, 15 * u), P(-5 * u, 20 * u, 15 * u)], fill=BLUE + (255,))
+    elif kind == "office":
+        b = iso_box(d, cx, base, 28 * u, 28 * u, 70 * u, (70, 130, 230), top=(120, 175, 255)); P = b["P"]
+        for z in range(8, 66, 9):
+            for x in (-9, 0, 9):
+                p = [P((x - 3) * u, 14 * u, z * u), P((x + 3) * u, 14 * u, z * u), P((x + 3) * u, 14 * u, (z + 5) * u), P((x - 3) * u, 14 * u, (z + 5) * u)]
+                d.polygon(p, fill=(200, 230, 255, 255))
+    elif kind == "laptop":
+        b = iso_box(d, cx, base, 50 * u, 34 * u, 4 * u, (205, 212, 225)); P = b["P"]
+        scr = [P(-25 * u, -17 * u, 4 * u), P(25 * u, -17 * u, 4 * u), P(25 * u, -24 * u, 36 * u), P(-25 * u, -24 * u, 36 * u)]
+        d.polygon(scr, fill=(60, 66, 80, 255))
+        ins = [P(-22 * u, -18 * u, 7 * u), P(22 * u, -18 * u, 7 * u), P(22 * u, -24 * u, 33 * u), P(-22 * u, -24 * u, 33 * u)]
+        d.polygon(ins, fill=CYAN + (255,))
+    elif kind == "coins":
+        for j, (ox, n) in enumerate([(-14, 5), (14, 3), (0, 7)]):
+            for k in range(n):
+                iso_disc(d, cx + ox * u, base + (6 if j == 2 else -4) * u - k * 6 * u, 13 * u, 5 * u, GOLD)
+    elif kind == "docs":
+        for k in range(4):
+            b = iso_box(d, cx, base - k * 3 * u, 40 * u, 48 * u, 2.5 * u, (238, 241, 247))
+        P = b["P"]
+        for k in range(5):
+            y = -16 + k * 7
+            d.line([P(-14 * u, y * u, 13 * u), P(12 * u, y * u, 13 * u)], fill=(150, 160, 180, 255), width=max(2, int(u * 1.3)))
+    elif kind == "factory":
+        b = iso_box(d, cx, base, 54 * u, 34 * u, 24 * u, (225, 228, 236)); P = b["P"]
+        for x in (-16, 0, 16):
+            d.polygon([P((x - 8) * u, -17 * u, 24 * u), P((x + 8) * u, -17 * u, 24 * u), P((x + 8) * u, 17 * u, 24 * u), P((x - 8) * u, 17 * u, 24 * u), P((x - 8) * u, 17 * u, 36 * u), P((x - 8) * u, -17 * u, 36 * u)], fill=(180, 188, 205, 255))
+        iso_box(d, *P(20 * u, -12 * u, 0), 8 * u, 8 * u, 56 * u, (190, 70, 60))
+    elif kind == "calc":
+        b = iso_box(d, cx, base, 36 * u, 48 * u, 6 * u, (214, 220, 232), top=(236, 240, 248)); P = b["P"]
+        d.polygon([P(-13 * u, -19 * u, 6.2 * u), P(13 * u, -19 * u, 6.2 * u), P(13 * u, -8 * u, 6.2 * u), P(-13 * u, -8 * u, 6.2 * u)], fill=(30, 60, 70, 255))
+        for i in range(3):
+            for j in range(3):
+                x, y = -10 + i * 10, 0 + j * 7
+                d.polygon([P((x - 3) * u, (y - 2) * u, 6.4 * u), P((x + 3) * u, (y - 2) * u, 6.4 * u), P((x + 3) * u, (y + 2) * u, 6.4 * u), P((x - 3) * u, (y + 2) * u, 6.4 * u)], fill=(70, 150, 240, 255))
+    elif kind == "bank":
+        b = iso_box(d, cx, base, 50 * u, 36 * u, 6 * u, (230, 233, 240)); P = b["P"]
+        for x in (-18, -6, 6, 18):
+            iso_box(d, *P(x * u, 12 * u, 6 * u), 5 * u, 5 * u, 26 * u, (240, 242, 248))
+        iso_box(d, *P(0, 0, 32 * u), 54 * u, 40 * u, 5 * u, (220, 224, 232))
+        d.polygon([P(-27 * u, 20 * u, 37 * u), P(27 * u, 20 * u, 37 * u), P(0, 20 * u, 52 * u)], fill=(205, 210, 222, 255))
+    elif kind == "car":
+        b = iso_box(d, cx, base - 4 * u, 56 * u, 28 * u, 12 * u, RED); P = b["P"]
+        iso_box(d, *P(-2 * u, 0, 12 * u), 30 * u, 24 * u, 11 * u, shade(RED, 1.1), top=(200, 230, 255))
+        for x in (-18, 18):
+            q = P(x * u, 14 * u, 0); d.ellipse([q[0] - 6 * u, q[1] - 6 * u, q[0] + 6 * u, q[1] + 6 * u], fill=(30, 30, 36, 255))
+    elif kind == "euro":
+        iso_disc(d, cx, base, 30 * u, 8 * u, GOLD)
+        d.text((cx, base - 8 * u), "€", font=font(PB, int(26 * u)), fill=shade(GOLD, 0.6) + (255,), anchor="mm")
+    im = im.resize((size, size), Image.LANCZOS)
+    _ic[key] = im; return im
+
+# ---------------- mappa dell'Italia a neon in prospettiva ----------------
+_MAPJ = None
+def _regions():
+    global _MAPJ
+    if _MAPJ is None: _MAPJ = json.load(open("/home/claude/mapassets/italia_map.json"))
+    return _MAPJ
+def _polys(g): return [g["coordinates"]] if g["type"] == "Polygon" else g["coordinates"]
+CITIES = {"Milano": (9.19, 45.46), "Torino": (7.69, 45.07), "Roma": (12.5, 41.9), "Napoli": (14.27, 40.85), "Bari": (16.87, 41.12),
+          "Palermo": (13.36, 38.12), "Firenze": (11.25, 43.77), "Bologna": (11.34, 44.49), "Venezia": (12.33, 45.44), "Genova": (8.93, 44.41),
+          "Cagliari": (9.11, 39.22), "Catania": (15.09, 37.5), "Trento": (11.12, 46.07), "Pescara": (14.21, 42.46), "Reggio Calabria": (15.65, 38.11)}
+
+class Proj:
+    """lon/lat -> schermo, con inclinazione 3D (tilt in gradi) e centro/larghezza scelti"""
+    def __init__(self, cx, cy, width, tilt=28, rot=0):
+        self.cx, self.cy, self.wd, self.t, self.rot = cx, cy, width, math.radians(tilt), math.radians(rot)
+        self.cos = math.cos(math.radians(42)); self.lon0, self.lat0 = 12.4, 41.9
+        self.k = width / ((18.6 - 6.5) * self.cos)
+    def __call__(self, lon, lat, z=0.0):
+        x = (lon - self.lon0) * self.cos * self.k; y = -(lat - self.lat0) * self.k
+        x, y = x * math.cos(self.rot) - y * math.sin(self.rot), x * math.sin(self.rot) + y * math.cos(self.rot)
+        # rotazione attorno all'asse x (il nord si allontana) + prospettiva
+        y3 = y * math.cos(self.t); zz = -y * math.sin(self.t) + 1600
+        f = 1600 / zz
+        return (self.cx + x * f, self.cy + y3 * f - z * f)
+
+_MAPCACHE = {}
+def neon_italy(pr, hl=(), hlcol=TEAL, key=None):
+    k = (key, pr.cx, pr.cy, pr.wd, pr.t, tuple(hl), hlcol)
+    if key is not None and k in _MAPCACHE: return _MAPCACHE[k]
+    S = 2; lay = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0)); d = ImageDraw.Draw(lay)
+    M = _regions()
+    for name, g in M["regions"].items():
+        c = hlcol if any(name.startswith(h) for h in hl) else (16, 34, 72)
+        for p in _polys(g):
+            pts = [tuple(v * S for v in pr(x, y)) for x, y in p[0]]
+            if len(pts) > 2: d.polygon(pts, fill=c + (235 if c != (16, 34, 72) else 230,))
+    for name, g in M["regions"].items():
+        for p in _polys(g):
+            pts = [tuple(v * S for v in pr(x, y)) for x, y in p[0]]
+            if len(pts) > 2: d.line(pts + [pts[0]], fill=CYAN + (170,), width=2 * S)
+    lay = lay.resize((W, H), Image.LANCZOS)
+    # contorno luminoso: dilatazione dell'alfa
+    a = lay.getchannel("A").point(lambda v: 255 if v > 40 else 0)
+    edge = ImageChops.subtract(a.filter(ImageFilter.MaxFilter(5)), a)
+    rim = Image.new("RGBA", lay.size, CYAN + (0,)); rim.putalpha(edge)
+    out = glow(rim, 10, 2.2); out.alpha_composite(lay); out.alpha_composite(rim)
+    if key is not None: _MAPCACHE[k] = out
+    return out
+
+# ---------------- scena ----------------
+class Scene:
+    def __init__(self, dur):
+        self.dur = dur; self.items = []; self.sfx = []; self.footer = ""; self.grid_floor = False; self.zoom = None
+    def _add(self, sfx=None, **kw):
+        kw.setdefault("t1", None); self.items.append(kw)
+        if sfx: self.sfx.append((kw["t0"], sfx))
+    def floor(self, on=True):
+        """griglia neon in prospettiva sul fondo"""
+        self.grid_floor = on
+    def camera(self, z0=1.0, z1=1.08, cx=None, cy=None):
+        """zoom lento di tutta la scena da z0 a z1"""
+        self.zoom = (z0, z1, cx if cx is not None else W / 2, cy if cy is not None else H * 0.42)
+    def italy(self, t0, t1=None, cx=None, cy=None, width=None, tilt=28, hl=(), pins=(), links=(), step=0.35, platform_size=None):
+        """mappa a neon. pins=[città o (lon,lat)], links=[(da, (x,y) schermo, kind)] archi luminosi verso icone 3D su piattaforme"""
+        cx = W / 2 if cx is None else cx; cy = H * 0.42 if cy is None else cy; width = width or W * 0.78
+        pr = Proj(cx, cy, width, tilt)
+        self._add(k="italy", t0=t0, t1=t1, pr=pr, hl=tuple(hl), sfx="whoosh_soft", key=id(self) + len(self.items))
+        for j, p in enumerate(pins):
+            ll = CITIES.get(p, p) if isinstance(p, str) else p
+            self._add(k="pin", t0=t0 + 0.6 + j * 0.15, t1=t1, xy=pr(*ll), sfx="pop" if j == 0 else None)
+        ps = platform_size or int(W * 0.17)
+        for j, (src, xy, kind) in enumerate(links):
+            ll = CITIES.get(src, src) if isinstance(src, str) else src
+            tj = t0 + 1.0 + j * step
+            self._add(k="arc", t0=tj, t1=t1, a=pr(*ll), b=xy)
+            self._add(k="iso", t0=tj + 0.35, t1=t1, xy=xy, kind=kind, size=ps, sfx="pop")
+    def iso(self, kind, xy, t0, t1=None, size=220, platform=True):
+        self._add(k="iso", kind=kind, xy=xy, t0=t0, t1=t1, size=size, platform=platform, sfx="pop")
+    def card(self, title, xy, t0, t1=None, w=None, h=None, icon=None, theme="light", big=None, sub=None, tilt=0):
+        """carta 3D: theme light (argento) / blue / teal; icon = kind isometrico; big = numero grande"""
+        w = w or int(W * 0.40); h = h or int(w * 1.15)
+        self._add(k="card", title=title, xy=xy, t0=t0, t1=t1, w=w, h=h, icon=icon, theme=theme, big=big, sub=sub, tilt=tilt, sfx="pop")
+    def grid(self, t0, t1=None, cols=2, rows=2, box=None, dur=0.8):
+        """griglia neon che si disegna (per mettere le carte nelle celle)"""
+        box = box or (0, int(H * 0.17), W, int(H * 0.70))
+        self._add(k="grid", t0=t0, t1=t1, cols=cols, rows=rows, box=box, dur=dur, sfx="whoosh_soft")
+    def network(self, center_title, t0, t1=None, n=10, seed=4, labels=None, center_xy=None):
+        """rete di carte con linee luminose verso una carta centrale"""
+        rng = random.Random(seed); cx, cy = center_xy or (W / 2, H * 0.42)
+        labels = labels or [""] * n; nodes = []
+        for j in range(n):
+            ang = 2 * math.pi * j / n + rng.uniform(-0.10, 0.10); r = rng.uniform(0.36, 0.44) * min(W, H * 0.62) * (0.70 if H > W else 1.0)
+            x = cx + r * math.cos(ang) * (1.7 if W > H else 1.0); y = cy + r * math.sin(ang) * (0.9 if W > H else 1.15)
+            mx = min(W, H) * 0.13; x = min(max(x, mx), W - mx)
+            nodes.append((x, y, labels[j % len(labels)], rng.random() < 0.5))
+        self._add(k="network", t0=t0, t1=t1, c=(cx, cy), nodes=nodes, title=center_title, sfx="whoosh_soft")
+    def circuit(self, title, t0, t1=None, xy=None, w=None, big=None, sub=None, seed=2):
+        """carta turchese con circuiti luminosi"""
+        xy = xy or (W / 2, H * 0.40); w = w or int(min(W, H) * 0.62)
+        self._add(k="circuit", title=title, xy=xy, t0=t0, t1=t1, w=w, big=big, sub=sub, seed=seed, sfx="ding")
+    def title(self, line1, t0, t1=None, line2=None, y=None, size=None):
+        """titolo grande: riga 1 bianca, riga 2 turchese"""
+        self._add(k="title", l1=line1, l2=line2, t0=t0, t1=t1, y=y or int(H * 0.16), size=size or int(min(W, H) * 0.085))
+    def big(self, text, t0, t1=None, xy=None, size=None, color=CYAN, sub=None):
+        self._add(k="big", text=text, t0=t0, t1=t1, xy=xy or (W / 2, H * 0.40), size=size or int(min(W, H) * 0.20), color=color, sub=sub, sfx="pop")
+    def cta(self, t0, text="Salvalo."):
+        self._add(k="cta", text=text, t0=t0, sfx="ding")
+
+def _alpha(it, t, fade=0.25):
+    if t < it["t0"]: return 0.0
+    a = ease((t - it["t0"]) / fade)
+    if it.get("t1") is not None and t > it["t1"]: a *= max(0.0, 1 - (t - it["t1"]) / 0.25)
+    return a
+
+def _fade(im, a):
+    if a >= 0.99: return im
+    im = im.copy(); im.putalpha(im.getchannel("A").point(lambda q: int(q * a))); return im
+
+def _paste(lay, im, cx, cy, s=1.0, a=1.0):
+    if s != 1.0: im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.BILINEAR)
+    lay.alpha_composite(_fade(im, a), (int(cx - im.width / 2), int(cy - im.height / 2)))
+
+_cards = {}
+def card_img(it):
+    key = (it["title"], it["w"], it["h"], it["icon"], it["theme"], it["big"], it["sub"])
+    if key in _cards: return _cards[key]
+    w, h = it["w"], it["h"]; pad = 40
+    im = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
+    sh = Image.new("RGBA", im.size, (0, 0, 0, 0)); ImageDraw.Draw(sh).rounded_rectangle([pad + 10, pad + 18, pad + w + 10, pad + h + 18], 34, fill=(0, 0, 0, 150))
+    im.alpha_composite(sh.filter(ImageFilter.GaussianBlur(14)))
+    th = it["theme"]
+    c0, c1 = {"light": ((246, 248, 252), (196, 204, 218)), "blue": ((70, 128, 240), (30, 70, 180)), "teal": ((60, 210, 196), (22, 140, 140))}[th]
+    grad = Image.new("RGBA", (w, h)); gd = ImageDraw.Draw(grad)
+    for y in range(h):
+        u = y / h; gd.line([(0, y), (w, y)], fill=tuple(int(c0[i] * (1 - u) + c1[i] * u) for i in range(3)) + (255,))
+    m = Image.new("L", (w, h), 0); ImageDraw.Draw(m).rounded_rectangle([0, 0, w - 1, h - 1], 30, fill=255)
+    im.paste(grad, (pad, pad), m)
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([pad, pad, pad + w - 1, pad + h - 1], 30, outline=(255, 255, 255, 200), width=3)
+    d.line([(pad + 30, pad + 4), (pad + w - 30, pad + 4)], fill=(255, 255, 255, 230), width=3)   # riflesso
+    tc = (24, 34, 60) if th == "light" else WHITE
+    y_text = pad + h * 0.78
+    if it["icon"]:
+        ic = iso_icon(it["icon"], int(min(w, h) * 0.66), platform=False)
+        im.alpha_composite(ic, (int(pad + w / 2 - ic.width / 2), int(pad + h * 0.06)))
+    elif it["big"]:
+        f = font(PB, int(w * 0.30))
+        while d.textlength(it["big"], font=f) > w * 0.86: f = font(PB, f.size - 4)
+        d.text((pad + w / 2, pad + h * 0.40), it["big"], font=f, fill=(CYAN if th == "light" else WHITE) + (255,), anchor="mm")
+        y_text = pad + h * 0.72
+    lines = it["title"].split("\n"); f = font(PB, int(w * 0.105))
+    while max(d.textlength(l, font=f) for l in lines) > w * 0.88 and f.size > 12: f = font(PB, f.size - 2)
+    for j, l in enumerate(lines):
+        d.text((pad + w / 2, y_text + (j - (len(lines) - 1) / 2) * f.size * 1.1), l, font=f, fill=tc + (255,), anchor="mm")
+    if it["sub"]:
+        d.text((pad + w / 2, pad + h - 34), it["sub"], font=font(PS, int(w * 0.06)), fill=(tc if th != "light" else (90, 100, 125)) + (255,), anchor="mm")
+    _cards[key] = im; return im
+
+_circ = {}
+def circuit_img(it):
+    key = (it["title"], it["w"], it["big"], it["sub"], it["seed"])
+    if key in _circ: return _circ[key]
+    w = it["w"]; h = int(w * 1.05); pad = 60
+    im = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+    d.rounded_rectangle([pad, pad, pad + w, pad + h], 34, fill=(24, 160, 150, 255))
+    tr = Image.new("RGBA", im.size, (0, 0, 0, 0)); dt = ImageDraw.Draw(tr); rng = random.Random(it["seed"])
+    for _ in range(26):
+        x = pad + rng.uniform(0.05, 0.95) * w; y = pad + rng.uniform(0.05, 0.95) * h; pts = [(x, y)]
+        for _ in range(3):
+            if rng.random() < 0.5: x += rng.choice([-1, 1]) * rng.uniform(20, 90)
+            else: y += rng.choice([-1, 1]) * rng.uniform(20, 90)
+            x = min(max(x, pad + 12), pad + w - 12); y = min(max(y, pad + 12), pad + h - 12); pts.append((x, y))
+        dt.line(pts, fill=(170, 255, 245, 200), width=3)
+        ex, ey = pts[-1]; dt.ellipse([ex - 6, ey - 6, ex + 6, ey + 6], outline=(190, 255, 250, 230), width=3)
+    im.alpha_composite(tr)
+    d.rounded_rectangle([pad + w * 0.12, pad + h * 0.22, pad + w * 0.88, pad + h * 0.80], 26, fill=(20, 130, 124, 235), outline=(190, 255, 250, 255), width=4)
+    if it["big"]:
+        f = font(PB, int(w * 0.24))
+        while d.textlength(it["big"], font=f) > w * 0.70: f = font(PB, f.size - 4)
+        d.text((pad + w / 2, pad + h * 0.43), it["big"], font=f, fill=(255, 255, 255, 255), anchor="mm")
+    lines = it["title"].split("\n"); f = font(PB, int(w * 0.085))
+    for j, l in enumerate(lines):
+        d.text((pad + w / 2, pad + h * (0.64 if it["big"] else 0.50) + j * f.size * 1.1), l, font=f, fill=(255, 255, 255, 255), anchor="mm")
+    if it["sub"]: d.text((pad + w / 2, pad + h * 0.90), it["sub"], font=font(PS, int(w * 0.05)), fill=(220, 255, 250, 255), anchor="mm")
+    out = glow(im, 22, 1.4); _circ[key] = out; return out
+
+_floor = None
+def floor_img():
+    global _floor
+    if _floor is None:
+        lay = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(lay)
+        hy = H * 0.52; vx = W / 2
+        for k in range(-14, 15):
+            d.line([(vx + k * 18, hy), (vx + k * W * 0.22, H)], fill=(60, 110, 255, 70), width=2)
+        for j in range(1, 16):
+            y = hy + (H - hy) * (j / 16) ** 1.8
+            d.line([(0, y), (W, y)], fill=(60, 110, 255, int(30 + 50 * j / 16)), width=2)
+        m = Image.linear_gradient("L").resize((W, H)); lay.putalpha(ImageChops.multiply(lay.getchannel("A"), m))
+        _floor = glow(lay, 6, 1.2)
+    return _floor
+
+def _bezier(a, b, u, lift):
+    mx, my = (a[0] + b[0]) / 2, min(a[1], b[1]) - lift
+    return ((1 - u) ** 2 * a[0] + 2 * (1 - u) * u * mx + u * u * b[0], (1 - u) ** 2 * a[1] + 2 * (1 - u) * u * my + u * u * b[1])
+
+def render(sc, t):
+    img = bg().copy()
+    if sc.grid_floor: img.alpha_composite(floor_img())
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0)); fx = Image.new("RGBA", (W, H), (0, 0, 0, 0)); ux = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(lay); df = ImageDraw.Draw(fx); du = ImageDraw.Draw(ux)
+    maps = [it for it in sc.items if it["k"] == "italy" and _alpha(it, t) > 0.01]
+    for it in maps:   # la mappa va sotto agli archi
+        a = _alpha(it, t); age = t - it["t0"]
+        _paste(img, neon_italy(it["pr"], it["hl"], key=it["key"]), W / 2, H / 2 + 60 * (1 - ease(age / 0.8)), a=a)
+    for it in sc.items:
+        a = _alpha(it, t)
+        if a <= 0.01: continue
+        k = it["k"]; age = t - it["t0"]; al = int(255 * a)
+        if k == "italy":
+            continue
+        elif k == "pin":
+            x, y = it["xy"]; s = _pop(age); r = 16 * s
+            df.ellipse([x - r * 2.2, y - r * 1.1, x + r * 2.2, y + r * 1.1], outline=RED + (int(al * 0.8),), width=3)
+            df.polygon([(x, y), (x - r, y - r * 1.8), (x + r, y - r * 1.8)], fill=RED + (al,))
+            df.ellipse([x - r * 1.1, y - r * 3.0, x + r * 1.1, y - r * 0.8], fill=RED + (al,))
+            df.ellipse([x - r * 0.45, y - r * 2.3, x + r * 0.45, y - r * 1.45], fill=(255, 255, 255, al))
+        elif k == "arc":
+            u = ease_io(min(1.0, age / 0.6)); n = 40
+            pts = [_bezier(it["a"], it["b"], u * j / n, H * 0.10) for j in range(n + 1)]
+            du.line(pts, fill=CYAN + (al,), width=4)
+            if u >= 1:   # impulso che viaggia
+                q = ((age - 0.6) * 0.7) % 1.0; px, py = _bezier(it["a"], it["b"], q, H * 0.10)
+                du.ellipse([px - 9, py - 9, px + 9, py + 9], fill=(220, 245, 255, al))
+        elif k == "iso":
+            im = iso_icon(it["kind"], it.get("size", 220), it.get("platform", True))
+            bob = 6 * math.sin(2 * math.pi * (t * 0.5 + it["xy"][0] * 0.002))
+            _paste(lay, im, it["xy"][0], it["xy"][1] + bob, s=_pop(age), a=a)
+        elif k == "card":
+            im = card_img(it); s = _pop(age, 0.4)
+            if it["tilt"]:
+                im = im.rotate(it["tilt"], resample=Image.BICUBIC, expand=True)
+            _paste(lay, im, it["xy"][0], it["xy"][1] + 80 * (1 - ease(age / 0.45)), s=s, a=a)
+        elif k == "grid":
+            x0, y0, x1, y1 = it["box"]; u = ease_io(min(1.0, age / it["dur"]))
+            for c in range(1, it["cols"]):
+                x = x0 + (x1 - x0) * c / it["cols"]; du.line([(x, y0), (x, y0 + (y1 - y0) * u)], fill=TEAL + (al,), width=4)
+            for r in range(1, it["rows"]):
+                y = y0 + (y1 - y0) * r / it["rows"]; du.line([(x0, y), (x0 + (x1 - x0) * u, y)], fill=TEAL + (al,), width=4)
+        elif k == "network":
+            cx, cy = it["c"]; cw = int(min(W, H * 0.6) * 0.30)
+            for j, (x, y, lab, blue) in enumerate(it["nodes"]):
+                tj = it["t0"] + 0.08 * j; u = ease_io(min(1.0, max(0.0, (t - tj) / 0.5)))
+                if u <= 0: continue
+                du.line([(cx, cy), (cx + (x - cx) * u, cy + (y - cy) * u)], fill=CYAN + (int(al * 0.8),), width=3)
+                q = ((t - tj) * 0.6 + j * 0.13) % 1.0
+                if u >= 1: du.ellipse([cx + (x - cx) * q - 6, cy + (y - cy) * q - 6, cx + (x - cx) * q + 6, cy + (y - cy) * q + 6], fill=(220, 245, 255, al))
+                sm = card_img(dict(title="", w=int(cw * 0.62), h=int(cw * 0.72), icon=None, theme="blue" if blue else "light", big=lab or None, sub=None))
+                _paste(lay, sm, x, y, s=_pop(t - tj - 0.3), a=a)
+            big = card_img(dict(title=it["title"], w=cw, h=int(cw * 1.1), icon="docs", theme="blue", big=None, sub=None))
+            _paste(lay, big, cx, cy, s=_pop(age, 0.45) * (1 + 0.03 * math.sin(t * 2)), a=a)
+        elif k == "circuit":
+            _paste(lay, circuit_img(it), *it["xy"], s=_pop(age, 0.45), a=a)
+        elif k == "title":
+            f = font(PB, it["size"]); y = it["y"] + 30 * (1 - ease(age / 0.35))
+            df.text((W / 2, y), it["l1"], font=f, fill=WHITE + (al,), anchor="mm")
+            if it["l2"]: df.text((W / 2, y + it["size"] * 1.1), it["l2"], font=f, fill=TEAL + (al,), anchor="mm")
+        elif k == "big":
+            f = font(PB, it["size"]); x, y = it["xy"]; s = _pop(age)
+            f = font(PB, max(10, int(it["size"] * s)))
+            df.text((x, y), it["text"], font=f, fill=it["color"] + (al,), anchor="mm")
+            if it["sub"]: df.text((x, y + it["size"] * 0.75), it["sub"], font=font(PB, int(it["size"] * 0.26)), fill=WHITE + (al,), anchor="mm")
+        elif k == "cta":
+            df.rectangle([0, 0, W, H], fill=NAVY0 + (int(220 * a),))
+            df.text((W / 2, H * 0.42), it["text"], font=font(PB, int(min(W, H) * 0.12)), fill=TEAL + (al,), anchor="mm")
+            df.text((W / 2, H * 0.48), "Seguici: ogni giorno i tuoi soldi, spiegati.", font=font(PS, int(min(W, H) * 0.037)), fill=WHITE + (al,), anchor="mm")
+    img.alpha_composite(glow(ux, 8, 1.5)); img.alpha_composite(lay); img.alpha_composite(glow(fx, 8, 1.5))
+    if sc.zoom:
+        z0, z1, zx, zy = sc.zoom; z = z0 + (z1 - z0) * min(1.0, t / max(0.1, sc.dur))
+        if abs(z - 1) > 1e-3:
+            cw, ch = W / z, H / z; bx, by = zx - cw * zx / W, zy - ch * zy / H
+            img = img.resize((W, H), Image.BILINEAR, box=(bx, by, bx + cw, by + ch))
+    return img
+
+### FILE: render.py
+import sys, json, os, subprocess, re, math
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+from engine import *
+from scenes import build
+import script as _script
+HEADER = _script.HEADER
+STYLE = getattr(_script, 'STYLE', 'lavagna')
+if STYLE == 'storie':
+    import flat
+if STYLE == 'dati':
+    import dark
+if STYLE == 'mappa':
+    import mapstyle
+if STYLE == 'illustrato':
+    import illus
+if STYLE == 'neon':
+    import neon
+
+PB = "/home/claude/fonts/Poppins-ExtraBold.ttf"
+PS = "/home/claude/fonts/Poppins-SemiBold.ttf"
+meta = json.load(open("vo.json"))
+N = len(meta)
+OUTRO = 1.8
+HERE = os.path.dirname(os.path.abspath(__file__))
+BADGE = Image.open(os.path.join(HERE, 'badge_video.png')).convert('RGBA')
+LOGO = Image.open(os.path.join(HERE, 'logo_outro.png')).convert('RGBA')
+LEAD = [0.25] + [0.15] * (N - 1)
+frames = []
+for i, m in enumerate(meta):
+    d = LEAD[i] + m["dur"] + (0.6 + OUTRO if i == N - 1 else 0.1)
+    frames.append(int(round(d * FPS)))
+STARTS = [sum(frames[:i]) / FPS for i in range(N)]
+
+if STYLE == 'storie':
+    STAGE = flat.make_stage()
+elif STYLE == 'dati':
+    DARKBG = dark.make_bg()
+elif STYLE in ('mappa', 'illustrato', 'neon'):
+    pass
+else:
+    BOARD = make_board()
+    GRAIN = make_grain()
+CAP_Y = {'storie': 1470, 'dati': 1430, 'mappa': 1345, 'illustrato': 1400, 'neon': 1420}.get(STYLE, 1420)
+
+# ---------- captions ----------
+def pages(words):
+    clauses, cur = [], []
+    for w in words:
+        cur.append(w)
+        if re.search(r"[.?:!,]$", w[0]):
+            clauses.append(cur); cur = []
+    if cur: clauses.append(cur)
+    out = []
+    for cl in clauses:
+        parts, cur = [], []
+        for w in cl:
+            if cur and (len(cur) >= 3 or len(" ".join(x[0] for x in cur + [w])) > 20):
+                parts.append(cur); cur = []
+            cur.append(w)
+        if cur: parts.append(cur)
+        if len(parts) > 1 and len(parts[-1]) == 1 and len(parts[-2]) >= 2 and not re.search(r"\d", parts[-1][0][0]):
+            parts[-1].insert(0, parts[-2].pop())
+        out += parts
+    return out
+
+CAP = []
+for i, m in enumerate(meta):
+    ws = [(w, s + LEAD[i], e + LEAD[i]) for w, s, e in m["words"]]
+    ps = pages(ws)
+    lst = []
+    for k, p in enumerate(ps):
+        t0 = p[0][1]
+        t1 = ps[k + 1][0][1] if k + 1 < len(ps) else p[-1][2] + 0.35
+        lst.append((t0, t1, p))
+    CAP.append(lst)
+
+RED = (230, 57, 70)
+def caption_img(p, active):
+    f = font(PS, 60) if STYLE == 'dati' else (font(PB, 70) if STYLE in ('mappa', 'illustrato', 'neon') else font(PB, 80))
+    tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    sp = tmp.textlength(" ", font=f) + 14
+    ws = [tmp.textlength(w[0], font=f) for w in p]
+    tw = int(sum(ws) + sp * (len(p) - 1)) + 80
+    im = Image.new("RGBA", (tw, 170), (0, 0, 0, 0))
+    sh = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(im); ds = ImageDraw.Draw(sh)
+    x = 40; y = 85
+    for k, (w, wd) in enumerate(zip(p, ws)):
+        if STYLE == 'dati':
+            col = (126, 214, 160) if k == active else (242, 242, 240)
+            d.text((x, y), w[0], font=f, fill=col + (255,), anchor="lm")
+            x += wd + sp
+            continue
+        if STYLE == 'illustrato':
+            isnum = bool(re.search(r"\d", w[0]))
+            col = (214, 58, 52) if (k == active or isnum) else (27, 42, 74)
+            d.text((x, y), w[0], font=f, fill=col + (255,), anchor="lm")
+            if k == active:
+                d.rounded_rectangle([x, y + 44, x + wd, y + 52], 4, fill=(214, 58, 52, 255))
+            x += wd + sp
+            continue
+        if STYLE == 'neon':
+            col = (38, 214, 196) if k == active else (255, 255, 255)
+            ds.text((x, y), w[0], font=f, fill=(38, 196, 184, 120 if k == active else 0), anchor="lm")
+            d.text((x, y), w[0], font=f, fill=col + (255,), anchor="lm", stroke_width=4, stroke_fill=(6, 11, 26, 255))
+            x += wd + sp
+            continue
+        if STYLE == 'mappa':
+            col = (255, 214, 64) if k == active else (255, 255, 255)
+            ds.text((x + 3, y + 5), w[0], font=f, fill=(0, 0, 0, 200), anchor="lm")
+            d.text((x, y), w[0], font=f, fill=col + (255,), anchor="lm", stroke_width=5, stroke_fill=(10, 10, 14, 255))
+            x += wd + sp
+            continue
+        if STYLE == 'storie':
+            isnum = bool(re.search(r"\d", w[0]))
+            if k == active or isnum:
+                bgc = (46, 170, 82) if isnum else (245, 196, 33)
+                d.rounded_rectangle([x - 14, y - 50, x + wd + 14, y + 46], 14, fill=bgc + (255,))
+            fg = (33, 26, 22) if (k == active and not isnum) else (255, 255, 255)
+            d.text((x, y), w[0], font=f, fill=fg + (255,), anchor="lm")
+            x += wd + sp
+            continue
+        if k == active:
+            d.rounded_rectangle([x - 14, y - 50, x + wd + 14, y + 46], 18, fill=RED + (255,))
+        ds.text((x + 4, y + 6), w[0], font=f, fill=(0, 0, 0, 160), anchor="lm")
+        d.text((x, y), w[0], font=f, fill=(255, 255, 255, 255), anchor="lm",
+               stroke_width=0 if k == active else 6, stroke_fill=(0, 0, 0, 255))
+        x += wd + sp
+    sh = sh.filter(ImageFilter.GaussianBlur(6))
+    sh.alpha_composite(im)
+    return sh
+
+def draw_caption(img, i, t):
+    for t0, t1, p in CAP[i]:
+        if t0 <= t < t1:
+            act = 0
+            for k, w in enumerate(p):
+                if t >= w[1]: act = k
+            im = caption_img(p, act)
+            if im.width > 980:
+                r = 980 / im.width; im = im.resize((980, int(im.height * r)), Image.LANCZOS)
+            age = t - t0
+            s = 0.82 + 0.18 * ease(age / 0.14) if age < 0.14 else 1.0
+            if s != 1.0:
+                im = im.resize((max(1, int(im.width * s)), max(1, int(im.height * s))), Image.BILINEAR)
+            img.alpha_composite(im, (int(540 - im.width / 2), int(CAP_Y - im.height / 2)))
+            return
+
+# ---------- header ----------
+HDR = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+d = ImageDraw.Draw(HDR)
+_f = font(PS, 30)
+_tw = d.textlength(HEADER, font=_f)
+d.rounded_rectangle([40, 222, 40 + _tw + 52, 290], 34, fill=(0, 0, 0, 100))
+d.text((66, 257), HEADER, font=_f, fill=(255, 255, 255, 240), anchor="lm")
+for k, col in enumerate([(0, 146, 70), (244, 245, 240), (206, 43, 55)]):
+    d.rectangle([66 + k * 34, 302, 66 + k * 34 + 32, 307], fill=col + (255,))
+HDR.alpha_composite(BADGE, (W - 40 - BADGE.width, 218))
+
+# ---------- frames ----------
+def frame(i, sc, n, total, pops):
+    if STYLE == 'storie':
+        return frame_storie(i, sc, n, total, pops)
+    if STYLE == 'dati':
+        return frame_dati(i, sc, n, total, pops)
+    if STYLE == 'mappa':
+        return frame_mappa(i, sc, n, total, pops)
+    if STYLE == 'illustrato':
+        return frame_illus(i, sc, n, total, pops)
+    if STYLE == 'neon':
+        return frame_neon(i, sc, n, total, pops)
+    t = n / FPS
+    lay = render_layer(sc, t)
+    a = np.asarray(lay, np.float32)
+    alpha = a[..., 3] / 255.0 * GRAIN
+    fade = 1.0
+    if n < 6: fade = n / 6
+    if i < N - 1 and n > total - 7: fade = max(0, (total - 1 - n) / 6)
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    if t >= t_o: fade *= max(0.0, 1 - (t - t_o) / 0.3)
+    alpha *= fade
+    out = BOARD * (1 - alpha[..., None]) + a[..., :3] * alpha[..., None]
+    img = Image.fromarray(out.astype(np.uint8))
+    # camera: slow push-in + punch on pops
+    z = 1.0 + 0.04 * (t / (total / FPS))
+    for pt in pops:
+        if 0 <= t - pt < 0.3:
+            z += 0.018 * (1 - (t - pt) / 0.3)
+    if z > 1.0005:
+        cw, ch = W / z, H / z
+        cx, cy = 540, 860
+        box = (cx - cw * cx / W, cy - ch * cy / H)
+        img = img.resize((W, H), Image.BILINEAR, box=(box[0], box[1], box[0] + cw, box[1] + ch))
+    img = img.convert("RGBA")
+    if t >= t_o:
+        k = max(0.0, 1 - (t - t_o) / 0.3)
+        hd = HDR.copy(); hd.putalpha(hd.getchannel("A").point(lambda v: int(v * k)))
+        img.alpha_composite(hd)
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            f2 = font(PS, 44); dd = ImageDraw.Draw(img)
+            dd.text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=f2, fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        img.alpha_composite(HDR)
+        draw_caption(img, i, t)
+    return img.convert("RGB")
+
+def frame_storie(i, sc, n, total, pops):
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = STAGE.copy()
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    flat.render_items(lay, sc, t)
+    fade = 1.0
+    if n < 5: fade = n / 5
+    if i < N - 1 and n > total - 6: fade = max(0, (total - 1 - n) / 5)
+    if t >= t_o: fade *= max(0.0, 1 - (t - t_o) / 0.3)
+    if fade < 0.999:
+        lay.putalpha(lay.getchannel("A").point(lambda v: int(v * fade)))
+    img.alpha_composite(lay)
+    z = 1.0 + 0.03 * (t / (total / FPS))
+    for pt in pops:
+        if 0 <= t - pt < 0.3: z += 0.015 * (1 - (t - pt) / 0.3)
+    if z > 1.0005:
+        cw, ch = W / z, flat.BAND_Y / z
+        cx, cy = 540, 800
+        bx, by = cx - cw * cx / W, cy - ch * cy / flat.BAND_Y
+        top = img.crop((0, 0, W, flat.BAND_Y)).resize((W, flat.BAND_Y), Image.BILINEAR, box=(bx, by, bx + cw, by + ch))
+        img.paste(top, (0, 0))
+    if t >= t_o:
+        k = ease((t - t_o) / 0.35)
+        dark = Image.new("RGBA", (W, H), (34, 26, 21, int(255 * k)))
+        img.alpha_composite(dark)
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            f2 = font(PS, 44); dd = ImageDraw.Draw(img)
+            dd.text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=f2, fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        img.alpha_composite(HDR)
+        draw_caption(img, i, t)
+    return img.convert("RGB")
+
+def frame_dati(i, sc, n, total, pops):
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = DARKBG.copy()
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dark.render_items(lay, sc, t, LOGO)
+    fade = 1.0
+    if n < 5: fade = n / 5
+    if i < N - 1 and n > total - 6: fade = max(0, (total - 1 - n) / 5)
+    if t >= t_o: fade *= max(0.0, 1 - (t - t_o) / 0.3)
+    if fade < 0.999:
+        lay.putalpha(lay.getchannel("A").point(lambda v: int(v * fade)))
+    img.alpha_composite(lay)
+    if t >= t_o:
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            f2 = font(PS, 44); dd = ImageDraw.Draw(img)
+            dd.text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=f2, fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        img.alpha_composite(HDR)
+        draw_caption(img, i, t)
+        if sc.footer:
+            dd = ImageDraw.Draw(img)
+            dd.text((540, 1530), sc.footer, font=font(PS, 24), fill=(95, 95, 100, 255), anchor="mm")
+    return img.convert("RGB")
+
+def frame_mappa(i, sc, n, total, pops):
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = mapstyle.render(sc, min(t, t_o))
+    if t >= t_o:
+        a1 = ease((t - t_o) / 0.35)
+        img.alpha_composite(Image.new("RGBA", (W, H), (8, 10, 14, int(252 * a1))))
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            dd = ImageDraw.Draw(img)
+            dd.text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=font(PS, 44), fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        fade = 1.0
+        if n < 4: fade = n / 4
+        img.alpha_composite(HDR)
+        draw_caption(img, i, t)
+        dd = ImageDraw.Draw(img)
+        foot = (sc.footer + " · " if sc.footer else "") + "mappa: ISTAT CC BY"
+        dd.text((540, 1585), foot, font=font(PS, 21), fill=(230, 230, 235, 200), anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0, 160))
+    return img.convert("RGB")
+
+def frame_illus(i, sc, n, total, pops):
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = illus.render(sc, min(t, t_o))
+    if t >= t_o:
+        a1 = ease((t - t_o) / 0.35)
+        img.alpha_composite(Image.new("RGBA", (W, H), (27, 42, 74, int(252 * a1))))
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            dd = ImageDraw.Draw(img)
+            dd.text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=font(PS, 44), fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        img.alpha_composite(HDR_IL)
+        draw_caption(img, i, t)
+        if sc.footer:
+            ImageDraw.Draw(img).text((540, 1560), sc.footer, font=font(PS, 24), fill=(120, 116, 110, 255), anchor="mm")
+    return img.convert("RGB")
+
+def frame_neon(i, sc, n, total, pops):
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = neon.render(sc, min(t, t_o))
+    if t >= t_o:
+        a1 = ease((t - t_o) / 0.35)
+        img.alpha_composite(Image.new("RGBA", (W, H), (6, 11, 26, int(252 * a1))))
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            sc_ = 0.9 + 0.1 * a2
+            lg = LOGO.resize((int(LOGO.width * sc_), int(LOGO.height * sc_)), Image.LANCZOS)
+            lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(540 - lg.width / 2), int(900 - lg.height / 2)))
+            ImageDraw.Draw(img).text((540, 900 + lg.height / 2 + 70), "Seguici ogni giorno", font=font(PS, 44), fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        fin = min(1.0, n / 5) if i > 0 else 1.0
+        if fin < 1: img.alpha_composite(Image.new("RGBA", (W, H), (6, 11, 26, int(255 * (1 - fin)))))
+        img.alpha_composite(HDR)
+        draw_caption(img, i, t)
+        if sc.footer:
+            ImageDraw.Draw(img).text((540, 1560), sc.footer, font=font(PS, 24), fill=(150, 165, 195, 255), anchor="mm")
+    return img.convert("RGB")
+
+HDR_IL = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+_d2 = ImageDraw.Draw(HDR_IL)
+_d2.rounded_rectangle([40, 222, 40 + _tw + 52, 290], 34, fill=(27, 42, 74, 255))
+_d2.text((66, 257), HEADER, font=_f, fill=(255, 255, 255, 255), anchor="lm")
+for k, col in enumerate([(0, 146, 70), (255, 255, 255), (206, 43, 55)]):
+    _d2.rectangle([66 + k * 34, 302, 66 + k * 34 + 32, 307], fill=col + (255,))
+HDR_IL.alpha_composite(BADGE, (W - 40 - BADGE.width, 218))
+
+def scene(i):
+    total = frames[i]
+    return build(i, total / FPS, LEAD[i], meta[i]["words"]), total
+
+def render_scene(i):
+    sc, total = scene(i)
+    pops = [t for t, k in sc.sfx if k in ("pop", "ding")]
+    tmp = f"scenes/s{i}.tmp.mp4"
+    p = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                          "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                          "-pix_fmt", "yuv420p", "-r", str(FPS), tmp], stdin=subprocess.PIPE)
+    for n in range(total):
+        p.stdin.write(frame(i, sc, n, total, pops).tobytes())
+    p.stdin.close()
+    if p.wait() == 0:
+        os.replace(tmp, f"scenes/s{i}.mp4")
+
+def events():
+    ev = []
+    for i in range(N):
+        sc, total = scene(i)
+        for t, k in sc.sfx: ev.append((STARTS[i] + t, k))
+        if i == N - 1: ev.append((STARTS[i] + total / FPS - OUTRO + 0.15, "whoosh")); ev.append((STARTS[i] + total / FPS - OUTRO + 0.5, "ding"))
+        if STYLE in ('storie', 'dati', 'mappa', 'illustrato', 'neon'):
+            continue
+        for t0, t1, kind, data in sc.items:
+            if kind == "stroke" and t1 - t0 >= 0.25:
+                ev.append((STARTS[i] + t0, "chalk:%.2f" % (t1 - t0)))
+            if kind == "text" and t1 - t0 >= 0.4:
+                ev.append((STARTS[i] + t0, "chalk:%.2f" % min(0.8, t1 - t0)))
+    return ev
+
+if __name__ == "__main__":
+    os.makedirs("scenes", exist_ok=True); os.makedirs("prev", exist_ok=True)
+    cmd = sys.argv[1]
+    if cmd == "preview":
+        for i in range(N):
+            sc, total = scene(i)
+            ws = meta[i]["words"]
+            tt = LEAD[i] + ws[len(ws) * 2 // 3][1] + 0.05
+            frame(i, sc, int(tt * FPS), total, []).save(f"prev/p{i}.jpg", quality=85)
+        print(frames, sum(frames) / FPS)
+    elif cmd == "scene":
+        render_scene(int(sys.argv[2]))
+    elif cmd == "events":
+        json.dump({"events": events(), "starts": STARTS, "lead": LEAD, "total": sum(frames) / FPS}, open("events.json", "w"))
+
+### FILE: render_wide.py
+import sys, json, os, subprocess, re
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from PIL import Image, ImageDraw, ImageFilter
+import wide
+from wide import W, H, FPS, CX, font, ease, PB, PS
+# stili "mappa" e "illustrato" anche nei video lunghi: stesse API dei reel, in 1920x1080
+try:
+    import mapstyle; mapstyle.set_size(W, H)
+except Exception as e:
+    mapstyle = None
+try:
+    import illus; illus.set_size(W, H)
+except Exception as e:
+    illus = None
+try:
+    import neon; neon.set_size(W, H)
+except Exception as e:
+    neon = None
+from scenes import build
+import script as _s
+
+meta = json.load(open("vo.json"))
+N = len(meta)
+OUTRO = 2.5
+BADGE = Image.open("badge_video.png").convert("RGBA")
+LOGO = Image.open("logo_outro.png").convert("RGBA")
+LEAD = [0.4] + [0.35] * (N - 1)
+frames = []
+for i, m in enumerate(meta):
+    d = LEAD[i] + m["dur"] + (0.6 + OUTRO if i == N - 1 else 0.25)
+    frames.append(int(round(d * FPS)))
+STARTS = [sum(frames[:i]) / FPS for i in range(N)]
+BGI = wide.make_bg()
+CAP_Y = 968
+
+def pages(words):
+    clauses, cur = [], []
+    for w in words:
+        cur.append(w)
+        if re.search(r"[.?:!,]$", w[0]): clauses.append(cur); cur = []
+    if cur: clauses.append(cur)
+    out = []
+    for cl in clauses:
+        parts, cur = [], []
+        for w in cl:
+            if cur and (len(cur) >= 5 or len(" ".join(x[0] for x in cur + [w])) > 34):
+                parts.append(cur); cur = []
+            cur.append(w)
+        if cur: parts.append(cur)
+        if len(parts) > 1 and len(parts[-1]) == 1 and len(parts[-2]) >= 3:
+            parts[-1].insert(0, parts[-2].pop())
+        out += parts
+    return out
+
+CAP = []
+for i, m in enumerate(meta):
+    ws = [(w, s + LEAD[i], e + LEAD[i]) for w, s, e in m["words"]]
+    ps = pages(ws); lst = []
+    for k, p in enumerate(ps):
+        t1 = ps[k + 1][0][1] if k + 1 < len(ps) else p[-1][2] + 0.35
+        lst.append((p[0][1], t1, p))
+    CAP.append(lst)
+
+def kind(sc):
+    if mapstyle is not None and isinstance(sc, mapstyle.Scene): return "mappa"
+    if illus is not None and isinstance(sc, illus.Scene): return "illustrato"
+    if neon is not None and isinstance(sc, neon.Scene): return "neon"
+    return "dati"
+
+_cache = {}
+def caption_img(p, active, style="dati"):
+    key = (tuple(w[0] for w in p), active, style)
+    if key in _cache: return _cache[key]
+    f = font(PS, 54) if style == "dati" else font(PB, 54)
+    tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    sp = tmp.textlength(" ", font=f) + (6 if style == "dati" else 12)
+    ws = [tmp.textlength(w[0], font=f) for w in p]
+    tw = int(sum(ws) + sp * (len(p) - 1)) + 60
+    im = Image.new("RGBA", (tw, 110), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+    x = 30
+    for k, (w, wd) in enumerate(zip(p, ws)):
+        if style == "neon":
+            col = (38, 214, 196) if k == active else (255, 255, 255)
+            d.text((x, 55), w[0], font=f, fill=col + (255,), anchor="lm", stroke_width=4, stroke_fill=(6, 11, 26, 255))
+        elif style == "mappa":
+            col = (255, 214, 64) if k == active else (255, 255, 255)
+            d.text((x, 55), w[0], font=f, fill=col + (255,), anchor="lm", stroke_width=5, stroke_fill=(10, 10, 14, 255))
+        elif style == "illustrato":
+            red = k == active or bool(re.search(r"\d", w[0]))
+            d.text((x, 55), w[0], font=f, fill=((214, 58, 52) if red else (27, 42, 74)) + (255,), anchor="lm")
+            if k == active: d.rounded_rectangle([x, 88, x + wd, 95], 3, fill=(214, 58, 52, 255))
+        else:
+            col = (126, 214, 160) if k == active else (242, 242, 240)
+            d.text((x, 55), w[0], font=f, fill=col + (255,), anchor="lm")
+        x += wd + sp
+    _cache[key] = im
+    return im
+
+def draw_caption(img, i, t, style="dati"):
+    for t0, t1, p in CAP[i]:
+        if t0 <= t < t1:
+            act = 0
+            for k, w in enumerate(p):
+                if t >= w[1]: act = k
+            im = caption_img(p, act, style)
+            if im.width > 1700:
+                r = 1700 / im.width; im = im.resize((1700, int(im.height * r)), Image.LANCZOS)
+            img.alpha_composite(im, (int(CX - im.width / 2), int(CAP_Y - im.height / 2)))
+            return
+
+def make_hdr(label, style="dati"):
+    hdr = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(hdr)
+    f = font(PS, 26); tw = d.textlength(label, font=f)
+    pill = {"dati": (255, 255, 255, 18), "mappa": (0, 0, 0, 110), "illustrato": (27, 42, 74, 255), "neon": (255, 255, 255, 22)}[style]
+    d.rounded_rectangle([50, 46, 50 + tw + 48, 102], 28, fill=pill)
+    d.text((74, 74), label, font=f, fill=(255, 255, 255, 235), anchor="lm")
+    for k, col in enumerate([(0, 146, 70), (244, 245, 240), (206, 43, 55)]):
+        d.rectangle([74 + k * 30, 112, 74 + k * 30 + 28, 116], fill=col + (255,))
+    b = BADGE.resize((int(BADGE.width * 0.8), int(BADGE.height * 0.8)), Image.LANCZOS)
+    hdr.alpha_composite(b, (W - 50 - b.width, 44))
+    # barra capitoli in basso
+    return hdr
+HDRS = {}
+def hdr(label, style):
+    if (label, style) not in HDRS: HDRS[(label, style)] = make_hdr(label, style)
+    return HDRS[(label, style)]
+
+def frame(i, sc, n, total):
+    st = kind(sc)
+    if st != "dati": return frame_full(i, sc, n, total, st)
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = BGI.copy()
+    lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    wide.render_items(lay, sc, t, LOGO)
+    fade = 1.0
+    if n < 6: fade = n / 6
+    if i < N - 1 and n > total - 7: fade = max(0, (total - 1 - n) / 6)
+    if t >= t_o: fade *= max(0.0, 1 - (t - t_o) / 0.3)
+    if fade < 0.999:
+        lay.putalpha(lay.getchannel("A").point(lambda v: int(v * fade)))
+    img.alpha_composite(lay)
+    if t >= t_o:
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            lg = LOGO.copy(); lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(CX - lg.width / 2), int(500 - lg.height / 2)))
+            ImageDraw.Draw(img).text((CX, 680), "Iscriviti al canale", font=font(PS, 46), fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+    else:
+        img.alpha_composite(hdr(_s.HEADERS[i], "dati"))
+        draw_caption(img, i, t)
+        if sc.footer:
+            ImageDraw.Draw(img).text((CX, 1048), sc.footer, font=font(PS, 22), fill=(95, 95, 100, 255), anchor="mm")
+        # barra di avanzamento capitoli
+        g = (STARTS[i] + t) / (sum(frames) / FPS)
+        ImageDraw.Draw(img).rectangle([0, H - 6, int(W * g), H], fill=(126, 214, 160, 255))
+    return img.convert("RGB")
+
+def frame_full(i, sc, n, total, st):
+    """scene a tutto schermo: mappa (mapstyle) o illustrato (illus)"""
+    t = n / FPS
+    t_o = total / FPS - OUTRO if i == N - 1 else 1e9
+    img = {"mappa": mapstyle, "illustrato": illus, "neon": neon}[st].render(sc, min(t, t_o))
+    if t >= t_o:
+        a1 = ease((t - t_o) / 0.35)
+        img.alpha_composite(Image.new("RGBA", (W, H), (13, 13, 15, int(252 * a1))))
+        a2 = ease((t - t_o - 0.15) / 0.45)
+        if a2 > 0:
+            lg = LOGO.copy(); lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a2)))
+            img.alpha_composite(lg, (int(CX - lg.width / 2), int(500 - lg.height / 2)))
+            ImageDraw.Draw(img).text((CX, 680), "Iscriviti al canale", font=font(PS, 46), fill=(255, 255, 255, int(230 * a2)), anchor="mm")
+        return img.convert("RGB")
+    # dissolvenza dal/al nero quando cambia stile tra una scena e l'altra
+    fin = 1.0
+    if i > 0 and TYPES[i - 1] != st and n < 8: fin = n / 8
+    if i < N - 1 and TYPES[i + 1] != st and n > total - 7: fin = min(fin, max(0, (total - 1 - n) / 6))
+    img.alpha_composite(hdr(_s.HEADERS[i], st))
+    draw_caption(img, i, t, st)
+    d = ImageDraw.Draw(img)
+    if st == "mappa":
+        foot = (sc.footer + " · " if sc.footer else "") + "mappa: ISTAT CC BY"
+        d.text((CX, 1048), foot, font=font(PS, 22), fill=(235, 235, 240, 220), anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0, 170))
+    elif sc.footer:
+        d.text((CX, 1048), sc.footer, font=font(PS, 22), fill=((150, 165, 195, 255) if st == "neon" else (120, 116, 110, 255)), anchor="mm")
+    g = (STARTS[i] + t) / (sum(frames) / FPS)
+    d.rectangle([0, H - 6, int(W * g), H], fill={"mappa": (255, 214, 64), "illustrato": (214, 58, 52), "neon": (38, 196, 184)}[st] + (255,))
+    if fin < 0.999:
+        img.alpha_composite(Image.new("RGBA", (W, H), (13, 13, 15, int(255 * (1 - fin)))))
+    return img.convert("RGB")
+
+def scene(i):
+    total = frames[i]
+    return build(i, total / FPS, LEAD[i], meta[i]["words"]), total
+
+def render_scene(i):
+    sc, total = scene(i)
+    tmp = f"scenes/s{i}.tmp.mp4"
+    p = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                          "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                          "-pix_fmt", "yuv420p", "-r", str(FPS), tmp], stdin=subprocess.PIPE)
+    for n in range(total):
+        p.stdin.write(frame(i, sc, n, total).tobytes())
+    p.stdin.close()
+    if p.wait() == 0: os.replace(tmp, f"scenes/s{i}.mp4")
+
+def events():
+    ev = []
+    for i in range(N):
+        sc, total = scene(i)
+        for t, k in sc.sfx: ev.append((STARTS[i] + t, k))
+        if i == N - 1:
+            ev.append((STARTS[i] + total / FPS - OUTRO + 0.15, "whoosh")); ev.append((STARTS[i] + total / FPS - OUTRO + 0.5, "ding"))
+    return ev
+
+TYPES = [kind(build(i, frames[i] / FPS, LEAD[i], meta[i]["words"])) for i in range(N)]
+
+if __name__ == "__main__":
+    os.makedirs("scenes", exist_ok=True); os.makedirs("prev", exist_ok=True)
+    cmd = sys.argv[1]
+    if cmd == "preview":
+        idx = [int(x) for x in sys.argv[2:]] or range(N)
+        for i in idx:
+            sc, total = scene(i)
+            ws = meta[i]["words"]
+            for q, frac in enumerate((0.25, 0.8)):
+                tt = LEAD[i] + ws[int((len(ws) - 1) * frac)][1] + 0.4
+                frame(i, sc, int(tt * FPS), total).save(f"prev/p{i}_{q}.jpg", quality=85)
+        print(frames, sum(frames) / FPS)
+    elif cmd == "scene":
+        render_scene(int(sys.argv[2]))
+    elif cmd == "events":
+        json.dump({"events": events(), "starts": STARTS, "lead": LEAD, "total": sum(frames) / FPS}, open("events.json", "w"))
+    elif cmd == "chapters":
+        for i, h in enumerate(_s.HEADERS):
+            if i == 0 or h != _s.HEADERS[i - 1]:
+                s = int(STARTS[i]); print(f"{s//60}:{s%60:02d} {h}")
+
+### FILE: README_NEON.md
+# Stile "NEON 3D" (reel 9:16 e video lunghi 16:9) — ITALIA TIMES
+
+Look "tecnologico": fondo blu notte, mappa dell'Italia a neon in prospettiva (contorni azzurri luminosi), piattaforme turchesi isometriche con icone 3D (negozio, casa, ufficio, portatile, monete, documenti, fabbrica, calcolatrice, banca, auto, euro) collegate da archi luminosi con impulsi che viaggiano, carte 3D argento/blu/turchesi con icona o numero grande, griglia neon che si disegna, rete di carte collegate a una carta centrale, carta "circuito" turchese, pavimento a griglia in prospettiva, titoli bianchi + turchese. Sottotitoli bianchi con parola attiva turchese. Ispirato a un formato che Amine ha visto funzionare (30/11/2026): NON copiare testi, personaggi o marchi di altri.
+
+## Quando usarlo
+Temi "a categorie" e "come funziona": tipi di partita IVA, regimi fiscali, tipi di contratto, tipi di pensione, bonus e requisiti, tasse sulla casa, procedure. La mappa neon con archi verso icone è perfetta come apertura ("in Italia…") e per dati territoriali semplici. Numeri sempre ufficiali, confermati da due fonti.
+
+## Setup
+`bash setup_mappa.sh` (serve italia_map.json). Reel: in script.py STYLE = "neon"; in scenes.py `from neon import *` + Clock (vedi scenes_neon_esempio.py). Video lunghi: in scenes.py `import neon as NE` e `sc = NE.Scene(dur)`; render_wide.py riconosce la scena e chiama NE.set_size(1920, 1080) da solo.
+
+## API (coordinate in pixel dello schermo)
+- `sc.italy(t0, t1=None, cx, cy, width, tilt=24-28, hl=["Lombardia"], pins=["Roma", ...], links=[(città, (x, y), kind), ...], step=0.4, platform_size=250)` mappa neon; ogni link disegna un arco dalla città a un'icona 3D su piattaforma in (x, y). Città disponibili: Milano, Torino, Roma, Napoli, Bari, Palermo, Firenze, Bologna, Venezia, Genova, Cagliari, Catania, Trento, Pescara, Reggio Calabria (o (lon, lat)).
+- `sc.iso(kind, (x, y), t0, size=260, platform=True)` icona 3D. kind: shop, house, office, laptop, coins, docs, factory, calc, bank, car, euro.
+- `sc.card("TITOLO\nriga 2", (x, y), t0, w, h, icon=kind | big="78%", theme="light"|"blue"|"teal", sub="...")` carta 3D.
+- `sc.grid(t0, cols=2, rows=2, box=(x0, y0, x1, y1))` griglia neon che si disegna (le carte vanno al centro delle celle).
+- `sc.network("CENTRO", t0, t1, n=8, labels=[...], center_xy=(x, y))` rete di carte (etichette brevi: 1-2 parole o un numero).
+- `sc.circuit("TITOLO", t0, xy=(x, y), w, big="23.400 €", sub="...")` carta circuito turchese (il numero chiave del video).
+- `sc.title("riga bianca", t0, line2="riga turchese", y, size)`, `sc.big("23.000 €", t0, xy, size, color=TEAL, sub)`.
+- `sc.floor()` pavimento a griglia neon; `sc.camera(1.0, 1.06)` lento zoom; `sc.cta(t0)`; `sc.footer = "Fonte: ..."`.
+
+## Layout
+Reel 1080x1920: header fino a y 310, contenuto tra y 360 e 1300, sottotitoli a y 1420, footer a y 1560. Video lunghi 1920x1080: contenuto tra y 130 e 880, sottotitoli a 968. Massimo 3-4 elementi grandi per volta; usa t1 per liberare lo spazio. Una grafica nuova ogni 3-4 secondi nei reel. Controlla SEMPRE i fotogrammi a metà e a fine scena (carte e circuiti non devono toccare titoli o sottotitoli).
+
+### FILE: script_neon_esempio.py
+STYLE = "neon"
+HEADER = "PARTITA IVA FORFETTARIA"
+SCENES = [
+    [("Nel [2025|duemilaventicinque] in Italia sono state aperte oltre [500.000|cinquecentomila] partite IVA.", 0.1), ("Quasi una su due ha scelto il forfettario.", 0.3)],
+    [("Ma non tutti pagano allo stesso modo.", 0.1), ("Conta il coefficiente:", 0.05),
+     ("[40%|quaranta per cento] nel commercio, [78%|settantotto per cento] per i professionisti, [86%|ottantasei per cento] nelle costruzioni.", 0.3)],
+    [("Esempio: una grafica incassa [30.000|trentamila] euro.", 0.1), ("Il reddito tassato è il [78%:|settantotto per cento:] [23.400|ventitremilaquattrocento] euro.", 0.3)],
+    [("Tolti i contributi INPS e l'imposta al [5%,|cinque per cento,]", 0.05), ("le restano circa [23.000|ventitremila] euro.", 0.3)],
+    [("Il [5%|cinque per cento] vale per i primi cinque anni.", 0.05), ("Poi si passa al [15%.|quindici per cento.]", 0.1), ("E il limite è di [85.000|ottantacinquemila] euro di ricavi.", 0.3)],
+    [("Tu hai la partita IVA? Scrivi il tuo settore nei commenti.", 0.1), ("Salvalo e seguici per capire i tuoi soldi.", 0.3)],
+]
+import re
+def tokens(cl):
+    out = []
+    for m in re.finditer(r"\[([^|\]]*)\|([^\]]*)\]|(\S+)", cl):
+        if m.group(3): out.append((m.group(3), m.group(3)))
+        else: out.append((m.group(1), m.group(2)))
+    return out
+
+### FILE: scenes_neon_esempio.py
+from neon import *
+
+class Clock:
+    def __init__(self, words, a): self.w, self.a = words, a
+    def __call__(self, prefix, nth=0, end=False):
+        hits = [w for w in self.w if w[0].lower().startswith(prefix.lower())]
+        if not hits: raise KeyError(prefix)
+        w = hits[min(nth, len(hits) - 1)]
+        return self.a + (w[2] if end else w[1])
+
+def build(i, dur, a, words):
+    T = Clock(words, a); sc = Scene(dur)
+    if i == 0:
+        sc.footer = "Fonte: MEF, Osservatorio partite IVA 2025 · mappa: ISTAT CC BY"
+        sc.camera(1.0, 1.06)
+        sc.italy(a, cx=540, cy=930, width=820, tilt=24, pins=["Roma", "Milano", "Napoli"],
+                 links=[("Milano", (190, 640), "shop"), ("Roma", (890, 640), "laptop"), ("Napoli", (190, 1200), "house"), ("Napoli", (890, 1190), "coins")],
+                 step=0.4, platform_size=250)
+        sc.title("1 su 2", T("Quasi"), line2="forfettario", y=390, size=92)
+    elif i == 1:
+        sc.footer = "Coefficienti di redditività: L. 190/2014, allegato 4"
+        sc.floor(); sc.title("Il coefficiente", a, y=400, size=84)
+        sc.grid(T("Conta"), cols=2, rows=2, box=(30, 500, 1050, 1300))
+        sc.card("COMMERCIO\n40%", (285, 700), T("40%"), w=400, h=360, icon="shop")
+        sc.card("PROFESSIONISTI\n78%", (795, 700), T("78%"), w=400, h=360, icon="laptop", theme="blue")
+        sc.card("COSTRUZIONI\n86%", (285, 1100), T("86%"), w=400, h=360, icon="house")
+        sc.iso("calc", (795, 1110), T("86%") + 0.4, size=280)
+    elif i == 2:
+        sc.footer = "Esempio di calcolo · coefficiente 78% (attività professionali)"
+        sc.iso("laptop", (540, 560), a, T("reddito") - 0.2, size=320)
+        sc.card("INCASSI", (540, 1010), T("30.000"), T("reddito") - 0.2, w=640, h=330, big="30.000 €")
+        sc.title("Esempio", a, line2="grafica", y=400, size=80)
+        sc.circuit("REDDITO TASSATO", T("reddito"), xy=(540, 920), w=600, big="23.400 €", sub="30.000 € × 78%")
+    elif i == 3:
+        sc.footer = "Esempio: INPS Gestione separata 26,07% · imposta sostitutiva 5%"
+        sc.network("GIULIA", a, T("restano") - 0.15, n=8, labels=["INPS", "5%", "NO IVA", "FATTURA", "CLIENTI", "78%", "30.000 €", "ATECO"], center_xy=(540, 860))
+        sc.big("≈ 23.000 €", T("restano"), xy=(540, 700), size=150, color=TEAL, sub="restano in un anno")
+        sc.iso("coins", (540, 1120), T("23.000"), size=300)
+    elif i == 4:
+        sc.footer = "Fonte: Agenzia delle Entrate · regime forfettario"
+        sc.floor()
+        sc.card("PRIMI 5 ANNI", (290, 560), T("5%"), w=400, h=380, big="5%", theme="blue")
+        sc.card("DOPO", (790, 560), T("15%"), w=400, h=380, big="15%", theme="teal")
+        sc.circuit("LIMITE RICAVI", T("limite"), xy=(540, 1045), w=480, big="85.000 €", sub="oltre 100.000 € si esce subito")
+    elif i == 5:
+        sc.title("E tu?", a, line2="che lavoro fai?", y=430, size=96)
+        for j, (k, xy) in enumerate([("shop", (220, 800)), ("laptop", (540, 760)), ("house", (860, 800)), ("factory", (380, 1110)), ("calc", (700, 1110))]):
+            sc.iso(k, xy, a + 0.3 + j * 0.15, size=270)
+        sc.cta(T("Salvalo"))
+    return sc
