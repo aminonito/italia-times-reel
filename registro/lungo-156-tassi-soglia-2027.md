@@ -8,7 +8,7 @@ Copione (160 scene; numeri parlati generati automaticamente):
 ## INTRO
 0. [il_person] Prendi in prestito 10.000 euro per cinque anni. Al tasso medio di oggi paghi circa 3.404 euro di interessi. Al limite massimo che la legge consente, ne paghi 5.643. Stessa somma, stessa durata: oltre 2.200 euro di differenza. Oggi vediamo da dove vengono questi numeri, e come usarli prima di firmare.
 1. [ne_map] Dal primo gennaio 2027 ci sono i nuovi tassi soglia antiusura, i limiti oltre i quali un tasso è usura. Valgono uguali da Milano a Palermo, fino al 31 marzo.
-2. [rows] In questo video vedremo come si calcola la soglia, i limiti del 2027 per mutui, prestiti, cessione del quinto, carte revolving e conto corrente, quanto sono saliti in un anno, sei famiglie tipo con i loro conti, e come capire da soli se un tasso è troppo alto.
+2. [rows] In questo video vedremo come si calcola la soglia, i limiti del 2027 per mutui, prestiti, cessione del quinto, carte revolving e conto corrente, quanto sono saliti in un anno, otto famiglie tipo con i loro conti, e come capire da soli se un tasso è troppo alto.
 3. [il_cards] Alla fine trovi la checklist completa, da salvare prima di firmare un finanziamento. Se non l'hai ancora fatto, iscriviti a ITALIA TIMES e attiva la campanella: ogni giorno pensioni, tasse e bonus spiegati con i conti veri.
 
 ## 1 · COS'È LA SOGLIA
